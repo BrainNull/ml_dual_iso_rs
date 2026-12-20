@@ -1,43 +1,35 @@
 # ml_dual_iso_rs
 
-A pure-Rust rewrite of the [Magic Lantern](https://magiclantern.fm/) `cr2hdr` dual-ISO post-processing tool.
+This fork of [Tinnci/ml_dual_iso_rs](https://github.com/Tinnci/ml_dual_iso_rs) converts Magic Lantern Dual ISO CR2 files to 16-bit DNG. The command-line tool uses Rust and rawler to decode the input and write the result.
 
-Converts dual-ISO RAW files (CR2 / DNG) captured by Magic Lantern-equipped Canon cameras into a single high-dynamic-range DNG, recovering roughly **3 extra stops of dynamic range** compared to a single-ISO exposure.
+## Changes in this fork
 
----
+- Fix the RAW to EV conversion and its inverse across the 16-bit range. [Upstream PR #9](https://github.com/Tinnci/ml_dual_iso_rs/pull/9) covers just this fix and its regression test.
+- Compare matching colour rows and estimate a separate black level for each row phase and column parity when the sensor has a usable masked border.
+- Keep measured samples in their original positions. Estimate missing samples from the same colour, then blend the exposures in linear low-ISO units.
+- Use the camera colour profile and write the estimated white balance, capture metadata, orientation and a thumbnail to the DNG.
+- Process rows in parallel and handle input files one at a time to limit peak memory use.
 
-## Features
+## Quick start
 
-- **Pure Rust** – no dcraw, no exiftool, no external C tools required
-- **rawler** integration for native CR2 / Canon DNG decoding
-- **AMaZE-inspired edge-aware interpolation** (mean2/3 or edge mode)
-- Chroma smoothing (2×2 / 3×3 / 5×5 median), dithering, bad-pixel correction, stripe-fix
-- White balance modes: Auto (graymax / graymed), EXIF, Kelvin temperature, Custom multipliers
-- Parallel processing of multiple files via **rayon**
-- **CLI** (`cr2hdr`) – drop-in replacement for the original tool
-- **GUI** (`dual-iso-gui`) – egui/eframe native desktop application with drag-and-drop
-- **xtask** task runner for development workflow
-
----
-
-## Quick Start
+Use a current stable Rust toolchain. Work on local copies of your CR2 files. The converter writes the DNG next to the input.
 
 ```bash
-# Clone
-git clone https://github.com/Tinnci/ml_dual_iso_rs.git
+git clone https://github.com/BrainNull/ml_dual_iso_rs.git
 cd ml_dual_iso_rs
-
-# Run the GUI
-cargo xtask run-gui
-
-# Convert a single file via CLI
-cargo xtask run-cli -- my_shot.CR2
-
-# Convert with options
-cargo xtask run-cli -- --iso-100 100 --iso-1600 1600 --amaze --cs3x3 my_shot.CR2
+cargo build --release -p cr2hdr
+cargo test --release -p dual-iso-core
+cargo run --release -p cr2hdr -- --skip-existing IMG_0001.CR2 IMG_0002.CR2
+cargo run --release -p cr2hdr -- --compress lossless IMG_0003.CR2
 ```
 
----
+The CLI skips frames with no detected Dual ISO pattern. It refuses to overwrite an existing DNG. Use `--skip-existing` to skip existing outputs without reporting an error.
+
+## Validation and limits
+
+The Windows CLI was tested on a single Canon EOS M set. It produced 36 DNG files and skipped 23 ordinary CR2 files, matching the original cr2hdr classification. All 36 DNG files decoded with LibRaw through rawpy and retained the capture date and orientation. One lossless output was also checked for pixel equality with the uncompressed output.
+
+The edge interpolation differs from the original C implementation. Colour and brightness can differ in low light. Other camera models, DNG input, the GUI and compatibility with individual photo editors still need testing. Some inherited CLI flags are experimental.
 
 ## Workspace Layout
 
@@ -48,9 +40,8 @@ ml_dual_iso_rs/
 ├── crates/
 │   ├── dual-iso-core/       # core library – pipeline algorithms
 │   └── dual-iso-gui/        # egui/eframe desktop GUI
-├── bins/
-│   └── cr2hdr/              # CLI binary (clap)
-└── original_src/            # original C source for reference
+└── bins/
+    └── cr2hdr/              # CLI binary (clap)
 ```
 
 ---
@@ -68,62 +59,12 @@ ml_dual_iso_rs/
 
 ---
 
-## CLI Usage
-
-```
-cr2hdr [OPTIONS] <FILES>...
-
-Options:
-  --iso-100 <N>       Low-ISO value (default: auto-detect)
-  --iso-1600 <N>      High-ISO value (default: auto-detect)
-  --amaze             Use AMaZE edge-aware interpolation (slower, better quality)
-  --cs2x2             Chroma smooth 2×2
-  --cs3x3             Chroma smooth 3×3 (default)
-  --cs5x5             Chroma smooth 5×5
-  --no-dither         Disable output dithering
-  --no-fixbp          Skip bad-pixel correction
-  --wb-kelvin <K>     Set white balance by colour temperature in Kelvin
-  --compress          Apply lossless DNG compression
-  -o <DIR>            Output directory (default: same as input)
-```
-
----
-
-## Pipeline Overview
-
-```
-CR2/DNG input
-    │
-    ▼
-rawler decode  →  RawImage (u16 Bayer mosaic)
-    │
-    ├─► detect ISO lines   (row-variance analysis)
-    ├─► deinterlace        (split bright / dark planes)
-    ├─► interpolate        (mean2/3 or AMaZE edge)
-    ├─► blend              (EV-space sigmoid blend)
-    ├─► chroma smooth      (median filter on R-G, B-G)
-    ├─► bad pixels         (neighbourhood median)
-    ├─► stripe fix         (per-row offset correction)
-    ├─► white balance      (scale R/B channels)
-    └─► dither             (Gaussian noise σ=0.5)
-         │
-         ▼
-      DNG output  (hand-crafted TIFF/DNG writer)
-```
-
----
-
-## Requirements
-
-- Rust **1.80+** (edition 2024)
-- macOS / Linux / Windows (cross-platform)
-
----
-
 ## Credits
 
-Original C implementation by **a1ex** and contributors: [Magic Lantern dual_iso module](https://bitbucket.org/hudson/magic-lantern/).  
-AMaZE algorithm from **RawTherapee**.  
+Original C implementation by **a1ex** and contributors: [Magic Lantern dual_iso module](https://bitbucket.org/hudson/magic-lantern/).
+
+AMaZE algorithm from **RawTherapee**.
+
 Kelvin→RGB conversion from CIE daylight locus formulae.
 
 ---

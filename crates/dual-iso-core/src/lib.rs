@@ -53,163 +53,62 @@ pub fn quick_analyze(raw: &RawImage) -> DualIsoAnalysis {
         }
     });
 
-    let total_mean = phase_means.iter().sum::<f64>() / 4.0;
-    let is_bright: [bool; 4] = std::array::from_fn(|i| phase_means[i] > total_mean);
-    let bright_count = is_bright.iter().filter(|&&b| b).count();
-
-    let pattern: String = is_bright
-        .iter()
-        .map(|&b| if b { 'B' } else { 'd' })
-        .collect();
-
-    // Strict dual-ISO criteria (from original cr2hdr):
-    //   - exactly 2 bright and 2 dark phases
-    //   - alternating: is_bright[0] != is_bright[2] && is_bright[1] != is_bright[3]
-    let alternating =
-        bright_count == 2 && is_bright[0] != is_bright[2] && is_bright[1] != is_bright[3];
-
-    // Compute EV separation between bright/dark groups.
-    let (bright_mean, dark_mean) = if bright_count > 0 && bright_count < 4 {
-        let bm: f64 = phase_means
-            .iter()
-            .zip(is_bright.iter())
-            .filter(|&(_, &b)| b)
-            .map(|(m, _)| m)
-            .sum::<f64>()
-            / bright_count as f64;
-        let dm: f64 = phase_means
-            .iter()
-            .zip(is_bright.iter())
-            .filter(|&(_, &b)| !b)
-            .map(|(m, _)| m)
-            .sum::<f64>()
-            / (4 - bright_count) as f64;
-        (bm, dm)
-    } else {
-        (total_mean, total_mean)
+    let found = detect::analyze_iso_lines(raw).ok();
+    let (pattern, iso_low, iso_high) = match &found {
+        Some(p) => (
+            p.is_bright
+                .iter()
+                .map(|&v| if v { 'B' } else { 'd' })
+                .collect::<String>(),
+            p.iso_lowlight,
+            p.iso_highlight,
+        ),
+        None => ("----".into(), 0, 0),
     };
-
-    let ev_sep = if dark_mean > 1.0 {
-        (bright_mean / dark_mean).log2()
-    } else {
-        0.0
-    };
-
-    // Confidence: alternating pattern + meaningful EV separation (>0.5 stop).
-    let confidence = if alternating && ev_sep > 0.5 {
-        (ev_sep / 4.0).clamp(0.3, 1.0) // ~1.0 at 4-stop separation
-    } else if bright_count == 2 && ev_sep > 0.3 {
-        0.2 // weak signal
-    } else {
-        0.0
-    };
-
-    let is_dual_iso = alternating && ev_sep > 0.5;
-
-    let iso_ratio = ev_sep.round() as u32;
-    let iso_low = 100;
-    let iso_high = if is_dual_iso {
-        100 * (1 << iso_ratio)
-    } else {
-        0
-    };
-
-    let status = if is_dual_iso {
-        format!(
-            "Dual ISO detected: ~{:.1} EV separation ({}/{})",
-            ev_sep, iso_low, iso_high
-        )
-    } else if bright_count == 2 {
-        format!("Unlikely dual ISO (EV sep = {ev_sep:.2}, pattern = {pattern})")
-    } else {
-        "Not dual ISO".into()
-    };
-
-    // Also try detect::analyze_iso_lines to see if the pipeline would accept it.
-    let pipeline_ok = detect::analyze_iso_lines(raw).is_ok();
-
-    let final_status = if is_dual_iso && pipeline_ok {
-        status
-    } else if is_dual_iso && !pipeline_ok {
-        format!("{status} (pipeline may reject)")
-    } else {
-        status
-    };
-
+    let is_dual_iso = found.is_some();
+    let ev = (iso_high.max(1) as f64 / iso_low.max(1) as f64).log2();
     DualIsoAnalysis {
         is_dual_iso,
-        confidence,
         phase_means,
         pattern,
         iso_low,
         iso_high,
-        status: final_status,
+        confidence: if is_dual_iso {
+            (ev / 4.).clamp(0.3, 1.)
+        } else {
+            0.
+        },
+        status: if is_dual_iso {
+            format!("Dual ISO, {ev:.2} EV")
+        } else {
+            "No usable dual ISO pattern".into()
+        },
     }
 }
 
-/// Run the full dual-ISO processing pipeline on a RawImage.
-/// Returns the processed 16-bit output image ready for DNG writing.
-pub fn process(raw: RawImage, config: &ProcessConfig) -> Result<RawImage, DualIsoError> {
+pub fn process(mut raw: RawImage, config: &ProcessConfig) -> Result<RawImage, DualIsoError> {
     use pipeline::*;
-
-    tracing::info!("detecting ISO line pattern");
-    let pattern = detect::analyze_iso_lines(&raw)?;
-    tracing::debug!(?pattern, "ISO line pattern");
-
-    tracing::info!("deinterlacing ISO planes");
-    let (mut bright_buf, mut dark_buf) = deinterlace::split_iso_planes(&raw.buffer, &pattern);
-
-    if config.use_stripe_fix {
-        tracing::info!("fixing horizontal stripes");
-        rayon::join(
-            || stripe_fix::fix_stripes(&mut bright_buf),
-            || stripe_fix::fix_stripes(&mut dark_buf),
-        );
-    }
-
-    if config.bad_pixels != BadPixelFix::Disabled {
-        tracing::info!("fixing bad pixels");
-        let aggressive = config.bad_pixels == BadPixelFix::Aggressive;
-        let mark = config.mark_bad_pixels_black;
-        rayon::join(
-            || bad_pixels::fix_bad_pixels(&mut bright_buf, aggressive, mark),
-            || bad_pixels::fix_bad_pixels(&mut dark_buf, aggressive, mark),
-        );
-    }
-
-    let (ev2raw, raw2ev) = build_ev_tables(raw.meta.black_level, raw.meta.white_level);
-
-    tracing::info!("interpolating (method={:?})", config.interp_method);
-    let (bright_interp, dark_interp) = rayon::join(
-        || interpolate::interpolate(&bright_buf, config, &raw.meta, &ev2raw, &raw2ev),
-        || interpolate::interpolate(&dark_buf, config, &raw.meta, &ev2raw, &raw2ev),
-    );
-
-    tracing::info!("blending dual-ISO planes");
-    let mut blended = blend::blend_iso_planes(blend::BlendParams {
-        bright: &bright_interp,
-        dark: &dark_interp,
-        _pattern: &pattern,
-        _config: config,
-        ev2raw: &ev2raw,
-        raw2ev: &raw2ev,
-        black_level: raw.meta.black_level,
-        white_level: raw.meta.white_level,
-    });
-
-    if config.chroma_smooth != ChromaSmoothSize::None {
-        tracing::info!("chroma smoothing ({:?})", config.chroma_smooth);
+    let c = detect::calibrate(&raw)?;
+    let mut blended = fusion::fuse(&raw, &c, config);
+    let scale = (65535 / raw.meta.white_level.max(1)).clamp(1, 4);
+    raw.meta.black_level *= scale;
+    raw.meta.white_level *= scale;
+    raw.meta.bits_per_pixel = 16;
+    if config.chroma_smooth != ChromaSmoothSize::None
+        && matches!(
+            raw.meta.bayer_pattern,
+            BayerPattern::Rggb | BayerPattern::Bggr
+        )
+    {
+        let (ev2raw, raw2ev) = build_ev_tables(raw.meta.black_level, raw.meta.white_level);
         chroma_smooth::chroma_smooth(&mut blended, config.chroma_smooth, &raw2ev, &ev2raw);
     }
-
-    let wb_multipliers = white_balance::compute_wb(&blended, &raw.meta, &config.white_balance);
-    tracing::debug!(?wb_multipliers, "white balance");
-
-    let result = RawImage {
-        buffer: blended,
-        meta: raw.meta,
-    };
-    Ok(result)
+    let wb = white_balance::compute_wb(&blended, &raw.meta, &config.white_balance);
+    if wb.iter().all(|v| v.is_finite() && *v > 0.0) {
+        raw.meta.pre_mul = wb;
+    }
+    raw.buffer = blended;
+    Ok(raw)
 }
 
 /// Build linear-to-EV and EV-to-linear lookup tables.
@@ -223,6 +122,7 @@ pub fn build_ev_tables(black_level: u16, _white_level: u16) -> (Vec<u16>, Vec<i3
 
     // ev2raw: EV index (offset by 10*EV_RES) → raw 16-bit value
     let mut ev2raw = vec![0u16; LUT_SIZE];
+
     for (i, slot) in ev2raw.iter_mut().enumerate() {
         let ev = (i as i32 + MIN_EV) as f64 / EV_RES as f64;
         let linear = 2f64.powf(ev);
@@ -230,8 +130,8 @@ pub fn build_ev_tables(black_level: u16, _white_level: u16) -> (Vec<u16>, Vec<i3
         *slot = raw.clamp(0, u16::MAX as i64) as u16;
     }
 
-    // raw2ev: raw value (0..0xFFFFF) → EV index
-    let mut raw2ev = vec![i32::MIN; 0x10_0000];
+    // raw2ev: raw value (0..0xFFFF) → EV index
+    let mut raw2ev = vec![i32::MIN; 0x1_0000];
     for (raw_val, ev_idx) in raw2ev.iter_mut().enumerate() {
         let linear = (raw_val as f64) - black_level as f64;
         if linear <= 0.0 {
@@ -248,7 +148,6 @@ pub fn build_ev_tables(black_level: u16, _white_level: u16) -> (Vec<u16>, Vec<i3
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn ev_tables_round_trip_raw_samples() {
         for (black, white) in [(2048, 14000), (0, u16::MAX)] {
@@ -260,6 +159,39 @@ mod tests {
                     restored.abs_diff(sample) <= 1,
                     "black={black}, white={white}, sample={sample}, restored={restored}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn raw_ev_roundtrip_preserves_headroom() {
+        let (rev, fwd) = build_ev_tables(2048, 14000);
+        for x in [2048, 2049, 2077, 2400, 6000, 13999, 45000, 65200] {
+            assert!(rev[(fwd[x] + 10 * EV_RESOLUTION) as usize].abs_diff(x as u16) <= 1);
+        }
+    }
+    #[test]
+    fn phase_and_colour_survive_all_four_offsets() {
+        for shift in 0..4 {
+            let mut buffer = RawBuffer::new(72, 64);
+            let values = [210, 320, 320, 130];
+            for y in 0..64 {
+                for x in 0..72 {
+                    let gain = if (y + shift) % 4 < 2 { 8 } else { 1 };
+                    buffer.set_pixel(x, y, 2048 + gain * values[y % 2 * 2 + x % 2]);
+                }
+            }
+            let raw = RawImage {
+                buffer,
+                meta: RawMetadata::default(),
+            };
+            assert!(quick_analyze(&raw).is_dual_iso);
+            let output = process(raw, &ProcessConfig::default()).unwrap();
+            for y in 0..64 {
+                for x in 0..72 {
+                    let expected = 4 * (2048 + values[y % 2 * 2 + x % 2]);
+                    assert!(output.buffer.pixel(x, y).abs_diff(expected) < 4);
+                }
             }
         }
     }
